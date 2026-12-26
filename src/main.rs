@@ -32,6 +32,9 @@ struct Args {
     /// Width and height of the RGB texture in pixels
     #[arg(long, default_value_t = 1024)]
     texture_size: u32,
+    /// Run DINO and triplane projections in Q4_K (also ARCANA_TRIPOSR_Q4=1; default F32)
+    #[arg(long)]
+    q4: bool,
 }
 
 fn main() -> Result<()> {
@@ -46,7 +49,8 @@ fn main() -> Result<()> {
     }
     let input = args.mesh.as_deref().map(Mesh::read).transpose()?;
     eprintln!("Encoding image and predicting triplanes");
-    let scene = triposr::reconstruct(&args.weights, &args.image)?;
+    let q4 = args.q4 || std::env::var("ARCANA_TRIPOSR_Q4").as_deref() == Ok("1");
+    let scene = triposr::reconstruct_with_q4(&args.weights, &args.image, q4)?;
     let mesh = if let Some(input) = input {
         input
     } else {

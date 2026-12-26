@@ -29,10 +29,16 @@ fn load_weights(weights: &Path) -> Result<VarBuilder<'static>> {
 
 /// Produce a queryable radiance field. Only the planes and MLP survive inference.
 pub fn reconstruct(weights: &Path, image: &Path) -> Result<Scene> {
+    reconstruct_with_q4(weights, image, false)
+}
+
+/// Optionally run DINO and triplane projections with packed Q4_K weights.
+/// The checkpoint, biases, attention, normalization and decoder remain F32.
+pub fn reconstruct_with_q4(weights: &Path, image: &Path, q4: bool) -> Result<Scene> {
     let vb = load_weights(weights)?;
     let pixels = input::prepare(image)?;
-    let context = encoder::dino(vb.pp("image_tokenizer.model"), &pixels)
+    let context = encoder::dino(vb.pp("image_tokenizer.model"), &pixels, q4)
         .context("DINO ViT-B/16 image encoder")?;
-    let planes = encoder::triplanes(vb.clone(), &context).context("triplane transformer")?;
+    let planes = encoder::triplanes(vb.clone(), &context, q4).context("triplane transformer")?;
     Scene::load(vb.pp("decoder.layers"), planes)
 }
