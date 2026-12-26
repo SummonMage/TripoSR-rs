@@ -1,0 +1,38 @@
+//! Native, single-image inference for the released stabilityai/TripoSR weights.
+mod encoder;
+mod field;
+mod input;
+
+pub use field::{RADIUS, Sample, Scene};
+
+use anyhow::{Context, Result, bail};
+use candle_core::{DType, Device};
+use candle_nn::VarBuilder;
+use std::path::Path;
+
+fn load_weights(weights: &Path) -> Result<VarBuilder<'static>> {
+    let ckpt = weights.join("model.ckpt");
+    let safe = weights.join("model.safetensors");
+    if ckpt.is_file() {
+        VarBuilder::from_pth(&ckpt, DType::F32, &Device::Cpu)
+            .with_context(|| format!("opening {}", ckpt.display()))
+    } else if safe.is_file() {
+        VarBuilder::from_buffered_safetensors(std::fs::read(&safe)?, DType::F32, &Device::Cpu)
+            .with_context(|| format!("opening {}", safe.display()))
+    } else {
+        bail!(
+            "expected model.ckpt or model.safetensors in {}",
+            weights.display()
+        )
+    }
+}
+
+/// Produce a queryable radiance field. Only the planes and MLP survive inference.
+pub fn reconstruct(weights: &Path, image: &Path) -> Result<Scene> {
+    let vb = load_weights(weights)?;
+    let pixels = input::prepare(image)?;
+    let context = encoder::dino(vb.pp("image_tokenizer.model"), &pixels)
+        .context("DINO ViT-B/16 image encoder")?;
+    let planes = encoder::triplanes(vb.clone(), &context).context("triplane transformer")?;
+    Scene::load(vb.pp("decoder.layers"), planes)
+}
