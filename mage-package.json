@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "executable": "triposr",
+  "operations": {
+    "triposr.mesh": {
+      "args": [
+        "--image", "@image.png",
+        {"if": "q4", "args": ["--q4"]},
+        {"if": "retry", "args": ["--texture-size", "2048", "--resolution", "256"]},
+        "--output", "!result.glb"
+      ],
+      "params": {"q4": "bool", "retry": "bool"}
+    },
+    "triposr.bake": {
+      "args": [
+        "--image", "@image.png", "--mesh", "@mesh.glb",
+        {"if": "q4", "args": ["--q4"]},
+        {"if": "retry", "args": ["--texture-size", "2048"]},
+        "--output", "!result.glb"
+      ],
+      "params": {"q4": "bool", "retry": "bool"}
+    }
+  }
+}

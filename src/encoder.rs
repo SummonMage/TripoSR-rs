@@ -1,42 +1,33 @@
-use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+use mage_inference::candle09::strict::Q4K;
 use candle_core::{Module, Result, Tensor};
 use candle_nn::{Linear, VarBuilder, group_norm, layer_norm, linear, linear_b, ops::softmax_last_dim};
 
 #[derive(Default)]
 struct Projections {
     q4: bool,
-    layers: usize,
-    weights: usize,
-    bytes: usize,
+    packed: Q4K,
 }
 
 impl Projections {
-    // Stream one projection at a time. Force the packed kernel rather than
-    // letting Candle's dequantization environment switches select dense GEMM.
+    fn block(&mut self, x: &Tensor, layer: Linear) -> Result<Tensor> {
+        if self.q4 {
+            return self.apply(x, layer);
+        }
+        mage_inference::candle09::Linear::from(layer).forward(x)
+    }
+
+    // Preserve the worker's explicit Q4_K mode for its original projections.
     fn apply(&mut self, x: &Tensor, layer: Linear) -> Result<Tensor> {
         if !self.q4 {
             return layer.forward(x);
         }
-        let w = QTensor::quantize(&layer.weight().contiguous()?, GgmlDType::Q4K)?;
-        let op = QMatMul::QTensor(w.into());
-        let bias = layer.bias().cloned();
-        drop(layer);
-        let y = op.forward(&x.contiguous()?)?;
-        if let QMatMul::QTensor(w) = &op {
-            self.layers += 1;
-            self.weights += w.shape().elem_count();
-            self.bytes += w.storage_size_in_bytes();
-        }
-        match bias {
-            Some(b) => y.broadcast_add(&b),
-            None => Ok(y),
-        }
+        self.packed.apply(x, layer)
     }
 
     fn report(&self, name: &str) {
         if self.q4 {
             eprintln!("{name}: Q4_K QMatMul: {} projections, {} weights, {} packed bytes",
-                self.layers, self.weights, self.bytes);
+                self.packed.layers, self.packed.weights, self.packed.bytes);
         }
     }
 }
@@ -103,13 +94,13 @@ pub(crate) fn dino(vb: VarBuilder, pixels: &Tensor, q4: bool) -> Result<Tensor> 
         let block = vb.pp("encoder.layer").pp(i);
         let y = layer_norm(768, 1e-12, block.pp("layernorm_before"))?.forward(&x)?;
         let mut project = |name: &str| {
-            p.apply(&y, linear(768, 768, block.pp("attention.attention").pp(name))?)
+            p.block(&y, linear(768, 768, block.pp("attention.attention").pp(name))?)
         };
         let a = attention(&project("query")?, &project("key")?, &project("value")?)?;
-        x = (x + p.apply(&a, linear(768, 768, block.pp("attention.output.dense"))?)?)?;
+        x = (x + p.block(&a, linear(768, 768, block.pp("attention.output.dense"))?)?)?;
         let y = layer_norm(768, 1e-12, block.pp("layernorm_after"))?.forward(&x)?;
-        let y = p.apply(&y, linear(768, 3072, block.pp("intermediate.dense"))?)?.gelu_erf()?;
-        x = (x + p.apply(&y, linear(3072, 768, block.pp("output.dense"))?)?)?;
+        let y = p.block(&y, linear(768, 3072, block.pp("intermediate.dense"))?)?.gelu_erf()?;
+        x = (x + p.block(&y, linear(3072, 768, block.pp("output.dense"))?)?)?;
     }
     p.report("DINO");
     layer_norm(768, 1e-12, vb.pp("layernorm"))?.forward(&x)
@@ -117,10 +108,10 @@ pub(crate) fn dino(vb: VarBuilder, pixels: &Tensor, q4: bool) -> Result<Tensor> 
 
 fn attend(p: &mut Projections, vb: VarBuilder, x: &Tensor, context: &Tensor) -> Result<Tensor> {
     let mut project = |name: &str, z: &Tensor| {
-        p.apply(z, linear_b(z.dim(1)?, 1024, false, vb.pp(name))?)
+        p.block(z, linear_b(z.dim(1)?, 1024, false, vb.pp(name))?)
     };
     let a = attention(&project("to_q", x)?, &project("to_k", context)?, &project("to_v", context)?)?;
-    p.apply(&a, linear(1024, 1024, vb.pp("to_out.0"))?)
+    p.block(&a, linear(1024, 1024, vb.pp("to_out.0"))?)
 }
 
 pub(crate) fn triplanes(root: VarBuilder, context: &Tensor, q4: bool) -> Result<Tensor> {
@@ -139,9 +130,9 @@ pub(crate) fn triplanes(root: VarBuilder, context: &Tensor, q4: bool) -> Result<
         let y = norm("norm2", &x)?;
         x = (x + attend(&mut p, block.pp("attn2"), &y, context)?)?;
         let y = norm("norm3", &x)?;
-        let gates = p.apply(&y, linear(1024, 8192, block.pp("ff.net.0.proj"))?)?.chunk(2, 1)?;
+        let gates = p.block(&y, linear(1024, 8192, block.pp("ff.net.0.proj"))?)?.chunk(2, 1)?;
         let gated = (&gates[0] * gates[1].gelu_erf()?)?;
-        x = (x + p.apply(&gated, linear(4096, 1024, block.pp("ff.net.2"))?)?)?;
+        x = (x + p.block(&gated, linear(4096, 1024, block.pp("ff.net.2"))?)?)?;
     }
     let x = (p.apply(&x, linear(1024, 1024, vb.pp("proj_out"))?)? + tokens(residual)?)?;
     // A 2x2 stride-2 transposed convolution is a linear projection followed
@@ -174,8 +165,9 @@ mod tests {
         let actual = packed.apply(&x, layer)?;
         let error = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(error > 0. && error < 0.01, "max error: {error}");
-        assert_eq!(dense.layers, 0);
-        assert_eq!((packed.layers, packed.weights, packed.bytes), (1, 512, 288));
+        assert_eq!(dense.packed.layers, 0);
+        let stats = packed.packed;
+        assert_eq!((stats.layers, stats.weights, stats.bytes), (1, 512, 288));
         Ok(())
     }
 
@@ -184,7 +176,7 @@ mod tests {
         let x = Tensor::ones((1, 32), DType::F32, &Device::Cpu)?;
         let mut p = Projections { q4: true, ..Default::default() };
         assert!(p.apply(&x, Linear::new(x.clone(), None)).is_err());
-        assert_eq!(p.layers, 0);
+        assert_eq!(p.packed.layers, 0);
         Ok(())
     }
 

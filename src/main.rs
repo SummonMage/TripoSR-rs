@@ -39,6 +39,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let _session = mage_inference::runtime::Session::enter().map_err(anyhow::Error::msg)?;
     ensure!((16..=512).contains(&args.resolution), "--resolution must be 16..512");
     ensure!((64..=4096).contains(&args.texture_size), "--texture-size must be 64..4096");
     ensure!(args.threshold > 0. && args.threshold.is_finite(), "invalid --threshold");
