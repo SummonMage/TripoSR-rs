@@ -1,6 +1,6 @@
-use mage_inference::candle09::strict::Q4K;
+use mage_inference::candle09::{self, strict::Q4K};
 use candle_core::{Module, Result, Tensor};
-use candle_nn::{Linear, VarBuilder, group_norm, layer_norm, linear, linear_b, ops::softmax_last_dim};
+use candle_nn::{Linear, VarBuilder, group_norm, layer_norm, linear, linear_b};
 
 #[derive(Default)]
 struct Projections {
@@ -13,13 +13,13 @@ impl Projections {
         if self.q4 {
             return self.apply(x, layer);
         }
-        mage_inference::candle09::Linear::from(layer).forward(x)
+        candle09::Linear::from(layer).forward(x)
     }
 
     // Preserve the worker's explicit Q4_K mode for its original projections.
     fn apply(&mut self, x: &Tensor, layer: Linear) -> Result<Tensor> {
         if !self.q4 {
-            return layer.forward(x);
+            return candle09::Linear::dense(layer.weight().clone(), layer.bias().cloned()).forward(x);
         }
         self.packed.apply(x, layer)
     }
@@ -33,20 +33,12 @@ impl Projections {
 }
 
 // Both transformers use 64 channels/head, but only DINO has Q/K/V biases.
-// Split queries, not keys: every softmax still covers the entire sequence.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let (tokens, width) = q.dims2()?;
     let heads = width / 64;
     let split = |x: &Tensor| x.reshape(((), heads, 64))?.transpose(0, 1)?.contiguous();
-    let (q, kt, v) = (split(q)?, split(k)?.t()?, split(v)?);
-    let mut chunks = Vec::new();
-    for offset in (0..tokens).step_by(256) {
-        let queries = q.narrow(1, offset, (tokens - offset).min(256))?.contiguous()?;
-        let scores = (queries.matmul(&kt)? * 0.125)?;
-        let output = softmax_last_dim(&scores)?.matmul(&v)?;
-        chunks.push(output.transpose(0, 1)?.contiguous()?.reshape(((), width))?);
-    }
-    Tensor::cat(&chunks, 0)
+    candle09::attention(&split(q)?, &split(k)?, &split(v)?, 0.125, None, false)?
+        .transpose(0, 1)?.contiguous()?.reshape((tokens, width))
 }
 
 // PyTorch bicubic interpolation, align_corners=false, a=-0.75. The original
@@ -72,9 +64,9 @@ fn position_weights() -> Vec<f32> {
 fn positions(pos: Tensor) -> Result<Tensor> {
     let w = Tensor::from_vec(position_weights(), (32, 14), pos.device())?;
     let patches = pos.narrow(0, 1, 196)?.reshape((14, 14 * 768))?;
-    let rows = w.matmul(&patches)?.reshape((32, 14, 768))?;
+    let rows = candle09::matmul(&w, &patches)?.reshape((32, 14, 768))?;
     let columns = rows.transpose(0, 1)?.contiguous()?.reshape((14, 32 * 768))?;
-    let grid = w.matmul(&columns)?.reshape((32, 32, 768))?.transpose(0, 1)?;
+    let grid = candle09::matmul(&w, &columns)?.reshape((32, 32, 768))?.transpose(0, 1)?;
     Tensor::cat(&[pos.narrow(0, 0, 1)?, grid.contiguous()?.reshape((1024, 768))?], 0)
 }
 

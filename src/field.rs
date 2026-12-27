@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
-use candle_core::{Device, Module, Tensor};
-use candle_nn::{Linear, VarBuilder, linear, ops::silu};
+use candle_core::{Module, Tensor};
+use candle_nn::{VarBuilder, ops::silu};
+use mage_inference::candle09::{Linear, dense, device};
 
 pub const RADIUS: f32 = 0.87;
 
@@ -22,7 +23,7 @@ impl Scene {
         for i in 0..10 {
             let input = if i == 0 { 120 } else { 64 };
             let output = if i == 9 { 4 } else { 64 };
-            layers.push(linear(input, output, vb.pp(2 * i))?);
+            layers.push(dense(input, output, vb.pp(2 * i))?);
         }
         Ok(Self { layers, planes: planes.flatten_all()?.to_vec1()? })
     }
@@ -38,7 +39,7 @@ impl Scene {
                     sample_plane(&self.planes[start..], u, v, &mut dest[i*40..(i+1)*40]);
                 }
             }
-            let mut x = Tensor::from_vec(features, (batch.len(), 120), &Device::Cpu)?;
+            let mut x = Tensor::from_vec(features, (batch.len(), 120), &device()?)?;
             for (i, layer) in self.layers.iter().enumerate() {
                 x = layer.forward(&x)?;
                 if i + 1 != self.layers.len() {
