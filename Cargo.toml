@@ -3,7 +3,10 @@ name = "triposr"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Native CPU inference and textured GLB/OBJ export for stabilityai/TripoSR"
+description = "Native inference and textured GLB/OBJ export for stabilityai/TripoSR"
+
+[features]
+vulkan = ["mage-inference/vulkan"]
 
 [dependencies]
 anyhow = "1"

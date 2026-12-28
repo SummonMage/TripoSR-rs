@@ -34,11 +34,7 @@ impl Projections {
 
 // Both transformers use 64 channels/head, but only DINO has Q/K/V biases.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    let (tokens, width) = q.dims2()?;
-    let heads = width / 64;
-    let split = |x: &Tensor| x.reshape(((), heads, 64))?.transpose(0, 1)?.contiguous();
-    candle09::attention(&split(q)?, &split(k)?, &split(v)?, 0.125, None, false)?
-        .transpose(0, 1)?.contiguous()?.reshape((tokens, width))
+    candle09::geometry::attention(q, k, v, q.dim(1)? / 64)
 }
 
 // PyTorch bicubic interpolation, align_corners=false, a=-0.75. The original
